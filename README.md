@@ -1,6 +1,6 @@
-# MIDI Clone (WOLLER) — Phase 3
+# MIDI Clone (WOLLER) — Phase 4: Audio In
 
-Drop in a MIDI clip (bass, melody, arp, stab or chords). MIDI Clone measures which notes it uses and how often, then makes **10 new clips** with the same note percentages, the same length and the same rhythmic feel. Preview any of them through your own synth, lock the ones you like, and drag the keeper into Ableton.
+Drop in a MIDI clip **or an audio loop** (bass, melody, arp, stab, screech or chords). MIDI Clone measures which notes it uses and how often, then makes **10 new clips** with the same note percentages, the same length and the same rhythmic feel. Preview any of them through your own synth, lock the ones you like, and drag the keeper into Ableton.
 
 ![MIDI Clone](screenshot.png)
 
@@ -9,6 +9,32 @@ Drop in a MIDI clip (bass, melody, arp, stab or chords). MIDI Clone measures whi
 - **Note formula.** The source's notes and their shares are kept exactly. For example, D 50% / Eb 37.5% / Ab 12.5% stays D 50% / Eb 37.5% / Ab 12.5% in every clone. Clones only use notes from the source, so nothing goes higher or lower than your clip.
 - **Same length and phrase.** A 4-bar clip gives 4-bar clones. If your clip repeats a 2-bar phrase, the clones repeat a phrase too, with a small change the second time through.
 - **Different enough.** Each clone is checked against your clip and against the other lanes, and near-copies are regenerated. "x% like source" on each lane shows how many notes land on the same step and note as your clip.
+
+## Audio In (drop an audio loop)
+
+Drop a WAV, AIFF, FLAC or MP3 loop (or use Browse). MIDI Clone converts it to MIDI in the background, shows the notes over the loop's waveform, and from then on it works like a MIDI source: Key Check, Fix Key, 10 clones, drag-out.
+
+- **Tempo and length** come from the file name ("160bpm" or "_160"), otherwise from the loop's length and rhythm (loops are usually 1, 2, 4 or 8 bars).
+- **Root note** comes from the file name (the "G" in "Screech_G_160"), or set it with **Root**.
+- **Sound** (Auto picks one):
+  - **Clean** – bass, leads, plucks, arps: notes read directly by Spotify's Basic Pitch model, then cleaned up (ghost octaves and fifth layers removed, fragments joined, starts snapped to the real hits, wobble and sidechain pumping ignored).
+  - **Screech / hoover** – distorted sounds whose pitch can't be read directly: each hit is measured against the patch's own tone sweep, so the melody (how far each hit is shifted) is found, then anchored to the root note.
+  - **Chords** – pads and chord stabs: several notes at once, held notes split where the chord changes, reverb tails ignored.
+- **Unsure notes** show dashed with a "?". **Click a note** to select it, then **UP / DOWN / +OCT / -OCT / DELETE**.
+- **Sensitivity** (higher finds quieter, shorter notes), **Grid** (strict 16ths or loose) and **RE-CONVERT**.
+- **HEAR AUDIO** plays the original loop on the MIDI Clone track, restarting at each loop, so you can A/B it against the MIDI on your synth. Set the project to the loop's tempo for a perfect A/B.
+- The loop's location, your corrections and settings are saved with the set. If the audio file moves, the MIDI is kept.
+- If a source has almost nothing to rearrange (one note repeated), Generate loosens up (lets the rhythm move, then adds a few in-key notes) so the 10 clones are still different.
+
+**Measured accuracy** (notes exactly right: start on the 16th grid and pitch), 1.7 s to convert a 7-second loop:
+
+| Test set | Notes exactly right |
+|---|---|
+| Tuning set (10 loops incl. the Kortex screech, bass, hoover, arp, lead, pads, chord stabs) | 100% |
+| Held-out set (10 loops never used for tuning: new patterns, square / acid / supersaw / FM / sub sounds, reverb, sidechain pumping, 48 kHz stereo, quiet levels, file names without tempo or key) | 93.9% |
+| Plain Basic Pitch on the tuning set, for comparison | 65.8% (Kortex screech: 0%) |
+
+Weakest: supersaw chords and pads drenched in reverb and pumping (82–88%).
 
 ## Key Check (source pane)
 
@@ -85,6 +111,10 @@ Optional test tool: `-DMC_BUILD_TESTS=ON` builds `MidiCloneTest`. Run `MidiClone
 
 Phase 3 checks: chord percentages, voice leading, New Chords in key, source export (original and fixed), More like this, Match by playing time, and presets.
 
+Phase 4: add `--audio loop.wav truth.mid` to also check conversion (note for note against the truth), editing, Hear Audio, Re-convert, saving and cloning from audio, e.g. `MidiCloneTest Tools/testdata/SICK_D_BASELINE.mid out --audio Tools/testdata/RY_KORTEX_SCREECH_LOOP_022_G_160bpm.wav Tools/testdata/Kortex_Screech_G_160.mid`.
+
+`Tools/model/export_basic_pitch.py` regenerates the embedded model from Basic Pitch's `nmp.onnx`.
+
 `Tools/testdata` has test clips (your SICK_D bassline and testmid1 riff, a pad progression and a chord-stab riff) and the reference riff: `MidiCloneTest Tools/testdata/testmid1.mid out Tools/testdata/testmid1_C_phrygian.mid` checks that the riff is detected as C Phrygian / Stab, that Fix Key turns it into exactly the corrected file, and that repeated bars stay repeated.
 
 ## Not included
@@ -92,5 +122,8 @@ Phase 3 checks: chord percentages, voice leading, New Chords in key, source expo
 The optional Max for Live helper (writing clips straight into your set) isn't built: it needs Ableton Suite / Max for Live and can't be tested here. Dragging lanes and the source out covers the same job.
 
 ## Licence note
+
+See `THIRD_PARTY_NOTICES.md` (Basic Pitch is Apache-2.0).
+
 
 Built with JUCE (AGPLv3 or JUCE's commercial licences). Fine for personal use; check JUCE's licence before selling it.

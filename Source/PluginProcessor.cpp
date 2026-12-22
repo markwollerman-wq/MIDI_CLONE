@@ -1,5 +1,7 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "BinaryData.h"
+#include <numeric>
 
 namespace
 {
@@ -29,6 +31,13 @@ MidiCloneProcessor::MidiCloneProcessor()
     : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       params (*this, nullptr, "PARAMS", createLayout())
 {
+    converter.load (BinaryData::basic_pitch_mcnn, (size_t) BinaryData::basic_pitch_mcnnSize);
+}
+
+MidiCloneProcessor::~MidiCloneProcessor()
+{
+    stopTimer();
+    if (convertThread.joinable()) convertThread.join();
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout MidiCloneProcessor::createLayout()
@@ -56,7 +65,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout MidiCloneProcessor::createLa
 
 void MidiCloneProcessor::prepareToPlay (double sr, int)
 {
+    const bool rateChanged = std::abs (sampleRate - (sr > 0 ? sr : 44100.0)) > 0.5;
     sampleRate = sr > 0 ? sr : 44100.0;
+    if (rateChanged) prepareAudioPlayback();
     sounding.reset();
     lastPpqEnd = -1.0;
 }
@@ -138,6 +149,7 @@ void MidiCloneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
         }
     }
     hostPlaying = playing;
+    hostBpmSeen = bpm;
 
     const double samplesPerBeat = sampleRate * 60.0 / bpm;
     const double blockBeats = numSamples / samplesPerBeat;
@@ -197,6 +209,32 @@ void MidiCloneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
 
         if (! rendered && act >= 0)
             renderRange (act, p0, p1, p0, samplesPerBeat, numSamples, events);
+
+        // Hear Audio: the original loop, restarted at every loop start (bar-aligned in Ableton)
+        if (hearAudio.load() && ! playback.empty() && analysis.lengthBeats > 0.0)
+        {
+            const double L = analysis.lengthBeats;
+            const int chans = buffer.getNumChannels();
+            for (int i = 0; i < numSamples; ++i)
+            {
+                double idx;
+                if (playing)
+                {
+                    const double q = ppq + i / samplesPerBeat;
+                    double posBeats = std::fmod (q, L);
+                    if (posBeats < 0) posBeats += L;
+                    idx = posBeats * 60.0 / bpm * sampleRate;   // real time since the loop started
+                }
+                else
+                {
+                    idx = audioFreePos++;
+                    if (audioFreePos >= L * 60.0 / bpm * sampleRate) audioFreePos = 0.0;
+                }
+                const auto k = (size_t) idx;
+                const float v = k < playback.size() ? playback[k] * 0.8f : 0.0f;
+                for (int c = 0; c < chans; ++c) buffer.getWritePointer (c)[i] = v;
+            }
+        }
 
         if (act >= 0 && analysis.lengthBeats > 0.0)
         {
@@ -265,15 +303,42 @@ juce::String MidiCloneProcessor::loadMidiFile (const juce::File& file)
     auto check = mc::analyse (notes, beatsPerBar);
     if (! check.valid) return juce::String (check.problem);
 
-    std::sort (notes.begin(), notes.end(), [] (const mc::Note& x, const mc::Note& y)
-               { return x.start < y.start - 1e-9 || (std::abs (x.start - y.start) <= 1e-9 && x.pitch < y.pitch); });
-    auto report = mc::detectKey (notes, beatsPerBar);
+    {
+        const juce::SpinLock::ScopedLockType lock (dataLock);
+        sourceIsAudio = false;
+        audioMono.clear();
+        playback.clear();
+        audioPath.clear();
+        audioName.clear();
+        lastConvert = {};
+    }
+    hearAudio = false;
+    setSourceNotes (notes, std::vector<float> (notes.size(), 1.0f), beatsPerBar, file.getFileName());
+    return {};
+}
+
+void MidiCloneProcessor::setSourceNotes (std::vector<mc::Note> notes, std::vector<float> confidence, int beatsPerBar,
+                                         const juce::String& name)
+{
+    // sort notes and their confidence together
+    std::vector<size_t> order (notes.size());
+    std::iota (order.begin(), order.end(), 0);
+    std::sort (order.begin(), order.end(), [&] (size_t a, size_t b)
+    {
+        const auto& x = notes[a]; const auto& y = notes[b];
+        return x.start < y.start - 1e-9 || (std::abs (x.start - y.start) <= 1e-9 && x.pitch < y.pitch);
+    });
+    std::vector<mc::Note> sorted;
+    std::vector<float> conf;
+    for (auto i : order) { sorted.push_back (notes[i]); conf.push_back (i < confidence.size() ? confidence[i] : 1.0f); }
+    auto report = mc::detectKey (sorted, beatsPerBar);
 
     {
         const juce::SpinLock::ScopedLockType lock (dataLock);
-        rawNotes = notes;
+        rawNotes = sorted;
+        rawConfidence = conf;
         sourceBeatsPerBar = beatsPerBar;
-        sourceName = file.getFileName();
+        sourceName = name;
         keyReport = report;
         keyAuto = true;
         fixOn = false;
@@ -288,7 +353,243 @@ juce::String MidiCloneProcessor::loadMidiFile (const juce::File& file)
 
     applyTypeDefaults (getAnalysis().guessedType);   // the user can change the type afterwards
     ++changeCounter;
+}
+
+// ---------------------------------------------------------------------------
+// Audio In
+
+bool MidiCloneProcessor::isAudioFile (const juce::File& f)
+{
+    return f.hasFileExtension ("wav;wave;aif;aiff;flac;mp3;ogg;m4a");
+}
+
+juce::String MidiCloneProcessor::loadAudioFile (const juce::File& file)
+{
+    if (! converter.isLoaded()) return "The note model didn't load.";
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (file));
+    if (reader == nullptr) return "Couldn't read that audio file.";
+    const auto len = (int) juce::jmin<juce::int64> (reader->lengthInSamples, (juce::int64) (reader->sampleRate * 120.0));
+    if (len < reader->sampleRate * 0.25) return "That audio is too short to convert.";
+    juce::AudioBuffer<float> buf ((int) reader->numChannels, len);
+    reader->read (&buf, 0, len, 0, true, true);
+    std::vector<float> mono ((size_t) len, 0.0f);
+    for (int c = 0; c < buf.getNumChannels(); ++c)
+    {
+        const float* d = buf.getReadPointer (c);
+        for (int i = 0; i < len; ++i) mono[(size_t) i] += d[i] / (float) buf.getNumChannels();
+    }
+
+    if (convertThread.joinable()) convertThread.join();
+    {
+        const juce::SpinLock::ScopedLockType lock (dataLock);
+        audioMono = std::move (mono);
+        audioRate = reader->sampleRate;
+        audioPath = file.getFullPathName();
+        audioName = file.getFileName();
+        audioOptions = {};
+    }
+    hearAudio = false;
+    prepareAudioPlayback();
+    startConversion();
     return {};
+}
+
+void MidiCloneProcessor::reconvert (const AudioOptions& o)
+{
+    {
+        const juce::SpinLock::ScopedLockType lock (dataLock);
+        if (audioMono.empty()) return;
+        audioOptions = o;
+    }
+    if (convertThread.joinable()) convertThread.join();
+    startConversion();
+}
+
+void MidiCloneProcessor::startConversion()
+{
+    if (convertThread.joinable()) convertThread.join();
+    std::vector<float> mono;
+    double rate;
+    mc::audio::ConvertSettings cs;
+    {
+        const juce::SpinLock::ScopedLockType lock (dataLock);
+        mono = audioMono;
+        rate = audioRate;
+        cs.fileName = audioName.toStdString();
+        cs.kind = (mc::audio::SoundKind) audioOptions.kind;
+        cs.rootPitchClass = audioOptions.root;
+        cs.sensitivity = audioOptions.sensitivity;
+        cs.strictGrid = audioOptions.strictGrid;
+        cs.bpm = audioOptions.bpm;
+    }
+    cs.hostBpm = hostBpmSeen.load();
+    converting = true;
+    conversionReady = false;
+    ++changeCounter;
+    convertThread = std::thread ([this, mono = std::move (mono), rate, cs]
+    {
+        auto r = converter.convert (mono, rate, cs);
+        {
+            std::lock_guard<std::mutex> g (pendingLock);
+            pending = std::move (r);
+        }
+        conversionReady = true;
+    });
+    startTimerHz (20);
+}
+
+void MidiCloneProcessor::timerCallback()
+{
+    if (! conversionReady.exchange (false)) return;
+    stopTimer();
+    if (convertThread.joinable()) convertThread.join();
+    mc::audio::ConvertResult r;
+    {
+        std::lock_guard<std::mutex> g (pendingLock);
+        r = pending;
+    }
+    applyConversion (r);
+}
+
+bool MidiCloneProcessor::waitForConversion (int timeoutMs)
+{
+    const auto until = juce::Time::getMillisecondCounter() + (juce::uint32) timeoutMs;
+    while (! conversionReady.load() && juce::Time::getMillisecondCounter() < until) juce::Thread::sleep (10);
+    if (! conversionReady.load()) return false;
+    timerCallback();
+    return true;
+}
+
+void MidiCloneProcessor::applyConversion (const mc::audio::ConvertResult& r)
+{
+    converting = false;
+    {
+        const juce::SpinLock::ScopedLockType lock (dataLock);
+        lastConvert = r;
+    }
+    if (! r.ok)
+    {
+        ++changeCounter;
+        return;
+    }
+    {
+        const juce::SpinLock::ScopedLockType lock (dataLock);
+        sourceIsAudio = true;
+    }
+    setSourceNotes (r.notes, r.confidence, 4, audioName);
+
+    // the loop's root (from the file name or you) decides the key's home note when it fits
+    if (r.rootPitchClass >= 0)
+    {
+        const auto rep = getKeyReport();
+        if (! rep.ranked.empty())
+            for (auto& c : rep.ranked)
+            {
+                if (c.offKey > rep.ranked.front().offKey + 1) break;
+                if (c.key.root == r.rootPitchClass) { setKey (c.key); break; }
+            }
+    }
+    ++changeCounter;
+}
+
+void MidiCloneProcessor::prepareAudioPlayback()
+{
+    std::vector<float> mono;
+    double rate;
+    {
+        const juce::SpinLock::ScopedLockType lock (dataLock);
+        mono = audioMono;
+        rate = audioRate;
+    }
+    auto pb = mono.empty() ? std::vector<float>() : mc::audio::resample (mono, rate, sampleRate);
+    const juce::SpinLock::ScopedLockType lock (dataLock);
+    playback = std::move (pb);
+}
+
+void MidiCloneProcessor::setHearAudio (bool on)
+{
+    audioFreePos = 0.0;
+    hearAudio = on;
+    ++changeCounter;
+}
+
+MidiCloneProcessor::AudioInfo MidiCloneProcessor::getAudioInfo() const
+{
+    AudioInfo a;
+    const juce::SpinLock::ScopedLockType lock (dataLock);
+    a.isAudio = sourceIsAudio || ! audioMono.empty() || audioPath.isNotEmpty();
+    a.converting = converting.load();
+    a.fileMissing = audioPath.isNotEmpty() && audioMono.empty();
+    a.hearAudio = hearAudio.load();
+    a.fileName = audioName;
+    a.message = juce::String (lastConvert.message);
+    a.bpm = lastConvert.bpm;
+    a.hostBpm = hostBpmSeen.load();
+    a.bpmSource = juce::String (lastConvert.bpmSource);
+    a.bars = lastConvert.bars;
+    a.rootPc = lastConvert.rootPitchClass;
+    a.rootSource = juce::String (lastConvert.rootSource);
+    a.kind = (int) lastConvert.kind;
+    a.kindReason = juce::String (lastConvert.kindReason);
+    a.unsure = (int) std::count_if (rawConfidence.begin(), rawConfidence.end(), [] (float c) { return c < 0.5f; });
+    a.options = audioOptions;
+    a.waveform = lastConvert.waveform;
+    return a;
+}
+
+int MidiCloneProcessor::editSourceNote (int index, NoteEdit e)
+{
+    std::vector<mc::Note> notes;
+    std::vector<float> conf;
+    {
+        const juce::SpinLock::ScopedLockType lock (dataLock);
+        if (index < 0 || index >= (int) rawNotes.size()) return -1;
+        notes = rawNotes;
+        conf = rawConfidence;
+    }
+    conf.resize (notes.size(), 1.0f);
+    auto n = notes[(size_t) index];
+    switch (e)
+    {
+        case NoteEdit::up:         n.pitch = juce::jmin (127, n.pitch + 1); break;
+        case NoteEdit::down:       n.pitch = juce::jmax (0, n.pitch - 1); break;
+        case NoteEdit::octaveUp:   n.pitch = juce::jmin (127, n.pitch + 12); break;
+        case NoteEdit::octaveDown: n.pitch = juce::jmax (0, n.pitch - 12); break;
+        case NoteEdit::remove: break;
+    }
+    notes.erase (notes.begin() + index);
+    conf.erase (conf.begin() + index);
+    int newIndex = -1;
+    if (e != NoteEdit::remove)
+    {
+        // put it back in order (start, then pitch); an edited note counts as sure
+        size_t pos = 0;
+        while (pos < notes.size() && (notes[pos].start < n.start - 1e-9
+                                      || (std::abs (notes[pos].start - n.start) <= 1e-9 && notes[pos].pitch < n.pitch))) ++pos;
+        notes.insert (notes.begin() + (long) pos, n);
+        conf.insert (conf.begin() + (long) pos, 1.0f);
+        newIndex = (int) pos;
+    }
+    {
+        const juce::SpinLock::ScopedLockType lock (dataLock);
+        rawNotes = notes;
+        rawConfidence = conf;
+        keyReport = mc::detectKey (notes, sourceBeatsPerBar);
+    }
+    rebuild();
+    ++keyVersion;
+    ++changeCounter;
+    return newIndex;
+}
+
+std::vector<float> MidiCloneProcessor::getSourceConfidence() const
+{
+    const juce::SpinLock::ScopedLockType lock (dataLock);
+    auto c = rawConfidence;
+    c.resize (rawNotes.size(), 1.0f);
+    return c;
 }
 
 void MidiCloneProcessor::rebuild()
@@ -729,6 +1030,33 @@ void MidiCloneProcessor::getStateInformation (juce::MemoryBlock& destData)
         src.setProperty ("name", sourceName, nullptr);
         src.setProperty ("beatsPerBar", sourceBeatsPerBar, nullptr);
         src.setProperty ("notes", notesToString (rawNotes), nullptr);
+        {
+            juce::StringArray c;
+            for (float v : rawConfidence) c.add (juce::String (v, 2));
+            src.setProperty ("confidence", c.joinIntoString (","), nullptr);
+        }
+        if (sourceIsAudio)
+        {
+            juce::ValueTree au ("Audio");
+            au.setProperty ("path", audioPath, nullptr);
+            au.setProperty ("name", audioName, nullptr);
+            au.setProperty ("kind", audioOptions.kind, nullptr);
+            au.setProperty ("root", audioOptions.root, nullptr);
+            au.setProperty ("sensitivity", audioOptions.sensitivity, nullptr);
+            au.setProperty ("strict", audioOptions.strictGrid, nullptr);
+            au.setProperty ("bpmOverride", audioOptions.bpm, nullptr);
+            au.setProperty ("bpm", lastConvert.bpm, nullptr);
+            au.setProperty ("bpmSource", juce::String (lastConvert.bpmSource), nullptr);
+            au.setProperty ("bars", lastConvert.bars, nullptr);
+            au.setProperty ("rootPc", lastConvert.rootPitchClass, nullptr);
+            au.setProperty ("rootSource", juce::String (lastConvert.rootSource), nullptr);
+            au.setProperty ("convKind", (int) lastConvert.kind, nullptr);
+            au.setProperty ("kindReason", juce::String (lastConvert.kindReason), nullptr);
+            juce::StringArray w;
+            for (size_t i = 0; i < lastConvert.waveform.size(); i += 2) w.add (juce::String (lastConvert.waveform[i], 2));
+            au.setProperty ("waveform", w.joinIntoString (","), nullptr);
+            src.appendChild (au, nullptr);
+        }
         root.appendChild (src, nullptr);
 
         juce::ValueTree k ("Key");
@@ -797,6 +1125,58 @@ void MidiCloneProcessor::setStateInformation (const void* data, int sizeInBytes)
         lanes = restored;
         hasPrevious = false;
         analysis = {};
+        rawConfidence.clear();
+        for (auto& c : juce::StringArray::fromTokens (src.getProperty ("confidence").toString(), ",", ""))
+            rawConfidence.push_back (c.getFloatValue());
+        rawConfidence.resize (rawNotes.size(), 1.0f);
+
+        // an audio source: remember where the loop is (for Hear Audio and Re-convert)
+        auto au = src.getChildWithName ("Audio");
+        sourceIsAudio = au.isValid();
+        audioMono.clear();
+        playback.clear();
+        audioPath = sourceIsAudio ? au.getProperty ("path").toString() : juce::String();
+        audioName = sourceIsAudio ? au.getProperty ("name").toString() : juce::String();
+        lastConvert = {};
+        if (sourceIsAudio)
+        {
+            audioOptions.kind = (int) au.getProperty ("kind", 0);
+            audioOptions.root = (int) au.getProperty ("root", -1);
+            audioOptions.sensitivity = (float) (double) au.getProperty ("sensitivity", 0.5);
+            audioOptions.strictGrid = (bool) au.getProperty ("strict", true);
+            audioOptions.bpm = (double) au.getProperty ("bpmOverride", 0.0);
+            lastConvert.ok = true;
+            lastConvert.bpm = (double) au.getProperty ("bpm", 120.0);
+            lastConvert.bpmSource = au.getProperty ("bpmSource").toString().toStdString();
+            lastConvert.bars = (int) au.getProperty ("bars", 1);
+            lastConvert.rootPitchClass = (int) au.getProperty ("rootPc", -1);
+            lastConvert.rootSource = au.getProperty ("rootSource").toString().toStdString();
+            lastConvert.kind = (mc::audio::SoundKind) (int) au.getProperty ("convKind", 1);
+            lastConvert.kindReason = au.getProperty ("kindReason").toString().toStdString();
+            for (auto& w : juce::StringArray::fromTokens (au.getProperty ("waveform").toString(), ",", ""))
+            { lastConvert.waveform.push_back (w.getFloatValue()); lastConvert.waveform.push_back (w.getFloatValue()); }
+        }
+    }
+    if (sourceIsAudio && juce::File (audioPath).existsAsFile())
+    {
+        // reload the audio itself (not converted again: your corrections are kept)
+        juce::AudioFormatManager fm;
+        fm.registerBasicFormats();
+        if (std::unique_ptr<juce::AudioFormatReader> reader { fm.createReaderFor (juce::File (audioPath)) })
+        {
+            const auto len = (int) juce::jmin<juce::int64> (reader->lengthInSamples, (juce::int64) (reader->sampleRate * 120.0));
+            juce::AudioBuffer<float> buf ((int) reader->numChannels, len);
+            reader->read (&buf, 0, len, 0, true, true);
+            std::vector<float> mono ((size_t) len, 0.0f);
+            for (int c = 0; c < buf.getNumChannels(); ++c)
+                for (int i = 0; i < len; ++i) mono[(size_t) i] += buf.getReadPointer (c)[i] / (float) buf.getNumChannels();
+            {
+                const juce::SpinLock::ScopedLockType lock (dataLock);
+                audioMono = std::move (mono);
+                audioRate = reader->sampleRate;
+            }
+            prepareAudioPlayback();
+        }
     }
     if (! notes.empty()) rebuild();
     ++keyVersion;

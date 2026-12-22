@@ -181,11 +181,52 @@ void PianoRoll::setNotes (std::vector<mc::Note> n, double len, int bpb, int lowP
     repaint();
 }
 
+juce::Rectangle<float> PianoRoll::noteRect (const mc::Note& n) const
+{
+    auto b = getLocalBounds().toFloat();
+    const int rows = high - low + 1;
+    const float rowH = (b.getHeight() - 8.0f) / (float) rows;
+    const float noteH = juce::jlimit (3.0f, 9.0f, rowH * 0.8f);
+    const float x = b.getX() + (float) (n.start / lengthBeats) * b.getWidth();
+    const float w = juce::jmax (2.0f, (float) (n.length / lengthBeats) * b.getWidth() - 1.0f);
+    const float yCentre = b.getBottom() - 4.0f - ((float) (n.pitch - low) + 0.5f) * rowH;
+    return { x, yCentre - noteH / 2, w, noteH };
+}
+
+int PianoRoll::noteAt (juce::Point<int> p) const
+{
+    int best = -1;
+    float bestD = 1e9f;
+    for (size_t i = 0; i < notes.size(); ++i)
+    {
+        const auto r = noteRect (notes[i]).expanded (2.0f, 4.0f);
+        if (! r.contains (p.toFloat())) continue;
+        const float d = std::abs (r.getCentreY() - (float) p.y);
+        if (d < bestD) { bestD = d; best = (int) i; }
+    }
+    return best;
+}
+
 void PianoRoll::paint (juce::Graphics& g)
 {
     auto b = getLocalBounds().toFloat();
     g.setColour (juce::Colour (0xff09090b));
     g.fillRoundedRectangle (b, 4.0f);
+
+    // the audio loop's waveform, faint, behind the notes
+    if (! waveform.empty())
+    {
+        juce::Path wave;
+        const float mid = b.getCentreY(), half = b.getHeight() * 0.45f;
+        wave.startNewSubPath (b.getX(), mid);
+        for (size_t i = 0; i < waveform.size(); ++i)
+            wave.lineTo (b.getX() + b.getWidth() * (float) i / (float) waveform.size(), mid - waveform[i] * half);
+        for (size_t i = waveform.size(); i-- > 0;)
+            wave.lineTo (b.getX() + b.getWidth() * (float) i / (float) waveform.size(), mid + waveform[i] * half);
+        wave.closeSubPath();
+        g.setColour (Pal::red.withAlpha (0.10f));
+        g.fillPath (wave);
+    }
 
     // beat and bar lines
     const int beats = (int) std::lround (lengthBeats);
@@ -197,19 +238,10 @@ void PianoRoll::paint (juce::Graphics& g)
         g.drawVerticalLine ((int) x, b.getY() + 2, b.getBottom() - 2);
     }
 
-    const int rows = high - low + 1;
-    const float inner = b.getHeight() - 8.0f;
-    const float rowH = inner / (float) rows;
-    const float noteH = juce::jlimit (3.0f, 9.0f, rowH * 0.8f);
-
     for (size_t i = 0; i < notes.size(); ++i)
     {
-        const auto& n = notes[i];
         const int style = i < styles.size() ? styles[i] : 0;
-        const float x = b.getX() + (float) (n.start / lengthBeats) * b.getWidth();
-        const float w = juce::jmax (2.0f, (float) (n.length / lengthBeats) * b.getWidth() - 1.0f);
-        const float yCentre = b.getBottom() - 4.0f - ((float) (n.pitch - low) + 0.5f) * rowH;
-        juce::Rectangle<float> r (x, yCentre - noteH / 2, w, noteH);
+        const auto r = noteRect (notes[i]);
         if (style == 1)
         {
             // out of key: hollow white note
@@ -217,20 +249,41 @@ void PianoRoll::paint (juce::Graphics& g)
             g.fillRoundedRectangle (r.expanded (1.8f), 3.0f);
             g.setColour (juce::Colours::white);
             g.drawRoundedRectangle (r, 1.5f, 1.4f);
-            continue;
         }
-        g.setColour (Pal::red.withAlpha (0.22f));
-        g.fillRoundedRectangle (r.expanded (1.8f), 3.0f);
-        g.setColour (Pal::red);
-        g.fillRoundedRectangle (r, 1.5f);
-        g.setColour (juce::Colours::white.withAlpha (0.25f));
-        g.fillRect (r.withHeight (1.0f).reduced (1.0f, 0.0f));
-        if (style >= 2)
+        else
         {
-            // moved by Fix Key: white outline (and a dot when it now repeats a neighbour)
+            const bool unsure = style == 4;
+            g.setColour (Pal::red.withAlpha (0.22f));
+            g.fillRoundedRectangle (r.expanded (1.8f), 3.0f);
+            g.setColour (unsure ? Pal::red.withAlpha (0.45f) : Pal::red);
+            g.fillRoundedRectangle (r, 1.5f);
+            g.setColour (juce::Colours::white.withAlpha (0.25f));
+            g.fillRect (r.withHeight (1.0f).reduced (1.0f, 0.0f));
+            if (style == 2 || style == 3)
+            {
+                // moved by Fix Key: white outline (and a dot when it now repeats a neighbour)
+                g.setColour (juce::Colours::white);
+                g.drawRoundedRectangle (r.expanded (1.0f), 2.0f, 1.2f);
+                if (style == 3) g.fillEllipse (r.getCentreX() - 2.0f, r.getY() - 7.0f, 4.0f, 4.0f);
+            }
+            if (unsure)
+            {
+                // the converter wasn't sure: dashed outline and a question mark
+                juce::Path p;
+                p.addRoundedRectangle (r.expanded (1.5f), 2.0f);
+                juce::Path dashed;
+                const float dash[] = { 2.0f, 2.0f };
+                juce::PathStrokeType (1.0f).createDashedStroke (dashed, p, dash, 2);
+                g.setColour (juce::Colours::white.withAlpha (0.8f));
+                g.fillPath (dashed);
+                g.setFont (juce::Font (juce::FontOptions (10.0f).withStyle ("Bold")));
+                g.drawText ("?", juce::Rectangle<float> (r.getX(), r.getY() - 12.0f, 10.0f, 10.0f), juce::Justification::centred);
+            }
+        }
+        if ((int) i == selected)
+        {
             g.setColour (juce::Colours::white);
-            g.drawRoundedRectangle (r.expanded (1.0f), 2.0f, 1.2f);
-            if (style == 3) g.fillEllipse (r.getCentreX() - 2.0f, r.getY() - 7.0f, 4.0f, 4.0f);
+            g.drawRoundedRectangle (r.expanded (2.5f), 3.0f, 2.0f);
         }
     }
 
@@ -314,7 +367,7 @@ SourcePane::SourcePane (MidiCloneProcessor& p) : proc (p)
     browse.onClick = [this]
     {
         chooser = std::make_unique<juce::FileChooser> ("Choose a MIDI clip",
-                      juce::File::getSpecialLocation (juce::File::userMusicDirectory), "*.mid;*.midi");
+                      juce::File::getSpecialLocation (juce::File::userMusicDirectory), "*.mid;*.midi;*.wav;*.aif;*.aiff;*.flac;*.mp3");
         chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                               [this] (const juce::FileChooser& fc)
                               {
@@ -345,8 +398,48 @@ SourcePane::SourcePane (MidiCloneProcessor& p) : proc (p)
         proc.setMoveTo (id >= 1 && id <= 12 ? id - 1 : -1);
     };
 
+    // audio row (shown for audio loops)
+    soundBox.addItemList ({ "Sound: Auto", "Clean", "Screech / hoover", "Chords" }, 1);
+    soundBox.setTooltip ("How to read the audio. Auto picks for you; Screech follows the pitch movement and anchors it to the root note.");
+    rootBox.addItem ("Root: auto", 100);
+    for (int r = 0; r < 12; ++r) rootBox.addItem ("Root: " + juce::String (mc::noteName (r)), r + 1);
+    rootBox.setTooltip ("The loop's root note. Taken from the file name when it's there (like the G in Screech_G_160).");
+    gridBox.addItemList ({ "Grid: strict", "Grid: loose" }, 1);
+    gridBox.setTooltip ("Strict snaps to 16ths; loose keeps more of the original feel.");
+    sensitivity.setSliderStyle (juce::Slider::LinearHorizontal);
+    sensitivity.setRange (0.0, 1.0, 0.01);
+    sensitivity.setValue (0.5, juce::dontSendNotification);
+    sensitivity.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+    sensitivity.setColour (juce::Slider::trackColourId, Pal::red);
+    sensitivity.setColour (juce::Slider::backgroundColourId, Pal::redDeep.brighter (0.4f));
+    sensitivity.setColour (juce::Slider::thumbColourId, Pal::redSoft);
+    sensitivity.setTooltip ("Sensitivity: higher finds more (quieter, shorter) notes. Press Re-convert after changing it.");
+    reconvertButton.setTooltip ("Convert the audio again with these settings (your corrections are replaced)");
+    hearButton.setClickingTogglesState (true);
+    hearButton.setTooltip ("Hear Audio: plays the original loop on this track, starting at each loop, so you can A/B it with the MIDI");
+    for (auto* c : std::initializer_list<juce::Component*> { &soundBox, &rootBox, &gridBox, &sensitivity, &reconvertButton, &hearButton })
+        addChildComponent (c);
+    soundBox.onChange = [this] { sendReconvert(); };
+    rootBox.onChange = [this] { sendReconvert(); };
+    gridBox.onChange = [this] { sendReconvert(); };
+    reconvertButton.onClick = [this] { sendReconvert(); };
+    hearButton.onClick = [this] { proc.setHearAudio (hearButton.getToggleState()); };
+
+    // note editing (click a note in the source to select it)
+    upButton.onClick      = [this] { edit (MidiCloneProcessor::NoteEdit::up); };
+    downButton.onClick    = [this] { edit (MidiCloneProcessor::NoteEdit::down); };
+    octUpButton.onClick   = [this] { edit (MidiCloneProcessor::NoteEdit::octaveUp); };
+    octDownButton.onClick = [this] { edit (MidiCloneProcessor::NoteEdit::octaveDown); };
+    deleteButton.onClick  = [this] { edit (MidiCloneProcessor::NoteEdit::remove); };
+    upButton.setTooltip ("Move the selected note up a half-step");
+    downButton.setTooltip ("Move the selected note down a half-step");
+    octUpButton.setTooltip ("Move the selected note up an octave");
+    octDownButton.setTooltip ("Move the selected note down an octave");
+    deleteButton.setTooltip ("Delete the selected note");
+    for (auto* b : { &upButton, &downButton, &octUpButton, &octDownButton, &deleteButton }) addChildComponent (b);
+
     preview.setTooltip ("Preview the source: sends it to your synth track, like the lanes");
-    setTooltip ("Hold and drag the piano roll into Ableton to keep the source (fixed / moved if those are on)");
+    setTooltip ("Click a note to correct it. Hold and drag the piano roll into Ableton to keep the source.");
     preview.onClick = [this]
     {
         if (! proc.hasSource()) return;
@@ -357,7 +450,7 @@ SourcePane::SourcePane (MidiCloneProcessor& p) : proc (p)
 bool SourcePane::isInterestedInFileDrag (const juce::StringArray& files)
 {
     for (auto& f : files)
-        if (f.endsWithIgnoreCase (".mid") || f.endsWithIgnoreCase (".midi"))
+        if (f.endsWithIgnoreCase (".mid") || f.endsWithIgnoreCase (".midi") || MidiCloneProcessor::isAudioFile (juce::File (f)))
             return true;
     return false;
 }
@@ -366,7 +459,7 @@ void SourcePane::filesDropped (const juce::StringArray& files, int, int)
 {
     dragOver = false;
     for (auto& f : files)
-        if (f.endsWithIgnoreCase (".mid") || f.endsWithIgnoreCase (".midi"))
+        if (f.endsWithIgnoreCase (".mid") || f.endsWithIgnoreCase (".midi") || MidiCloneProcessor::isAudioFile (juce::File (f)))
         {
             load (juce::File (f));
             break;
@@ -376,9 +469,68 @@ void SourcePane::filesDropped (const juce::StringArray& files, int, int)
 
 void SourcePane::load (const juce::File& f)
 {
+    roll.setSelected (-1);
+    if (MidiCloneProcessor::isAudioFile (f))
+    {
+        const auto err = proc.loadAudioFile (f);
+        if (onStatus) onStatus (err.isEmpty() ? "Converting " + f.getFileName() + " to MIDI..." : err);
+        refresh();
+        return;
+    }
     const auto err = proc.loadMidiFile (f);
     if (onStatus) onStatus (err.isEmpty() ? "Loaded " + f.getFileName() + ". Set your options and press Generate." : err);
     refresh();
+}
+
+void SourcePane::sendReconvert()
+{
+    MidiCloneProcessor::AudioOptions o;
+    o.kind = juce::jmax (0, soundBox.getSelectedItemIndex());
+    o.root = rootBox.getSelectedId() >= 1 && rootBox.getSelectedId() <= 12 ? rootBox.getSelectedId() - 1 : -1;
+    o.sensitivity = (float) sensitivity.getValue();
+    o.strictGrid = gridBox.getSelectedItemIndex() != 1;
+    o.bpm = proc.getAudioInfo().options.bpm;
+    roll.setSelected (-1);
+    proc.reconvert (o);
+    if (onStatus) onStatus ("Converting again...");
+    refresh();
+}
+
+void SourcePane::edit (MidiCloneProcessor::NoteEdit e)
+{
+    const int sel = roll.getSelected();
+    if (sel < 0) return;
+    const int now = proc.editSourceNote (sel, e);
+    refresh();
+    roll.setSelected (now);
+    resized();
+}
+
+void SourcePane::syncAudioControls()
+{
+    const auto a = proc.getAudioInfo();
+    converting = a.converting;
+    const bool show = a.isAudio;
+    for (auto* c : std::initializer_list<juce::Component*> { &soundBox, &rootBox, &gridBox, &sensitivity, &reconvertButton, &hearButton })
+        c->setVisible (show);
+    if (! show) { audioStatus.clear(); return; }
+    soundBox.setSelectedItemIndex (a.options.kind, juce::dontSendNotification);
+    rootBox.setSelectedId (a.options.root >= 0 ? a.options.root + 1 : 100, juce::dontSendNotification);
+    gridBox.setSelectedItemIndex (a.options.strictGrid ? 0 : 1, juce::dontSendNotification);
+    if (! sensitivity.isMouseButtonDown()) sensitivity.setValue (a.options.sensitivity, juce::dontSendNotification);
+    hearButton.setToggleState (a.hearAudio, juce::dontSendNotification);
+    hearButton.setEnabled (! a.fileMissing);
+
+    if (a.converting) { audioStatus = "Converting..."; return; }
+    if (a.fileMissing) { audioStatus = "Audio file not found (moved?): the MIDI is kept"; return; }
+    if (a.message.isNotEmpty() && a.bars == 0) { audioStatus = a.message; return; }
+    static const char* kinds[] = { "Auto", "Clean", "Screech / hoover", "Chords" };
+    audioStatus = juce::String (a.bpm, 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + " BPM (" + a.bpmSource + ")  -  "
+                + juce::String (a.bars) + (a.bars == 1 ? " bar" : " bars") + "  -  "
+                + kinds[juce::jlimit (0, 3, a.kind)] + "  -  root " + (a.rootPc >= 0 ? juce::String (mc::noteName (a.rootPc)) + " (" + a.rootSource + ")" : juce::String ("unknown"));
+    if (a.unsure > 0) audioStatus += "  -  " + juce::String (a.unsure) + " unsure (?)";
+    if (a.hearAudio && a.hostBpm > 0 && std::abs (a.hostBpm - a.bpm) > 0.5)
+        audioStatus += "  -  set the project to " + juce::String (a.bpm, 0) + " BPM for a perfect A/B";
 }
 
 void SourcePane::rebuildKeyMenu()
@@ -453,6 +605,8 @@ void SourcePane::refresh()
     if (! has)
     {
         summary.clear();
+        syncAudioControls();
+        for (auto* b : { &upButton, &downButton, &octUpButton, &octDownButton, &deleteButton }) b->setVisible (false);
         repaint();
         return;
     }
@@ -460,7 +614,17 @@ void SourcePane::refresh()
     syncKeyControls();
 
     const auto v = proc.getSourceView();
-    roll.setNotes (v.notes, v.lengthBeats, v.beatsPerBar, v.low - 1, v.high + 1, v.styles);
+    auto styles = v.styles;
+    const auto conf = proc.getSourceConfidence();
+    for (size_t i = 0; i < styles.size() && i < conf.size(); ++i)
+        if (styles[i] == 0 && conf[i] < 0.5f) styles[i] = 4;   // the converter wasn't sure
+    roll.setNotes (v.notes, v.lengthBeats, v.beatsPerBar, v.low - 1, v.high + 1, styles);
+    const auto ai = proc.getAudioInfo();
+    roll.setWaveform (ai.isAudio ? ai.waveform : std::vector<float>());
+    syncAudioControls();
+    const bool sel = roll.getSelected() >= 0 && roll.getSelected() < (int) v.notes.size();
+    if (! sel) roll.setSelected (-1);
+    for (auto* b : { &upButton, &downButton, &octUpButton, &octDownButton, &deleteButton }) b->setVisible (sel);
 
     juce::StringArray parts;
     const bool chordMode = (int) proc.params.getRawParameterValue ("type")->load() == (int) mc::MidiType::chords;
@@ -488,6 +652,15 @@ void SourcePane::mouseMove (const juce::MouseEvent& e)
 }
 
 void SourcePane::mouseDown (const juce::MouseEvent&) { dragStarted = false; }
+
+void SourcePane::mouseUp (const juce::MouseEvent& e)
+{
+    if (dragStarted || ! proc.hasSource() || ! roll.getBounds().contains (e.getMouseDownPosition())) return;
+    const int hit = roll.noteAt (e.getPosition() - roll.getPosition());
+    roll.setSelected (hit);
+    refresh();
+    resized();
+}
 
 void SourcePane::mouseDrag (const juce::MouseEvent& e)
 {
@@ -532,7 +705,14 @@ void SourcePane::paint (juce::Graphics& g)
         g.drawText ("Drop a MIDI clip here", getLocalBounds().withTrimmedBottom (24), juce::Justification::centred);
         g.setColour (Pal::dim);
         g.setFont (font (13.0f));
-        g.drawText ("or click Browse  -  bass, melody, arp, stab or chords", getLocalBounds().withTrimmedTop (34), juce::Justification::centred);
+        g.drawText ("or click Browse  -  MIDI or an audio loop (WAV / AIFF): bass, lead, screech, stab or chords",
+                    getLocalBounds().withTrimmedTop (34), juce::Justification::centred);
+        if (converting)
+        {
+            g.setColour (Pal::red);
+            g.setFont (font (15.0f, true));
+            g.drawText ("Converting audio to MIDI...", getLocalBounds().withTrimmedTop (90), juce::Justification::centred);
+        }
         return;
     }
 
@@ -552,9 +732,30 @@ void SourcePane::paint (juce::Graphics& g)
     g.setColour (keyStatusWarn ? Pal::redSoft : Pal::dim);
     g.drawText (keyStatus, status, juce::Justification::centredLeft);
 
+    if (! audioRow.isEmpty() && reconvertButton.isVisible())
+    {
+        g.setFont (font (11.0f, true));
+        g.setColour (Pal::dim);
+        g.drawText ("AUDIO", audioRow.withWidth (44), juce::Justification::centredLeft);
+        g.setFont (font (12.0f));
+        g.setColour (converting ? Pal::red : Pal::dim);
+        g.drawText (audioStatus, audioRow.withLeft (hearButton.getRight() + 10), juce::Justification::centredLeft);
+    }
+
     g.setColour (Pal::dim);
     g.setFont (font (13.0f));
-    g.drawText (summary, getLocalBounds().reduced (14, 8).removeFromBottom (18), juce::Justification::centredLeft);
+    auto sum = getLocalBounds().reduced (14, 8).removeFromBottom (18);
+    if (upButton.isVisible()) sum.setRight (upButton.getX() - 10);
+    g.drawText (summary, sum, juce::Justification::centredLeft);
+
+    if (converting)
+    {
+        g.setColour (Pal::bg.withAlpha (0.6f));
+        g.fillRect (roll.getBounds());
+        g.setColour (Pal::red);
+        g.setFont (font (16.0f, true));
+        g.drawText ("Converting audio to MIDI...", roll.getBounds(), juce::Justification::centred);
+    }
 }
 
 void SourcePane::resized()
@@ -575,14 +776,37 @@ void SourcePane::resized()
         fixButton.setBounds (row.removeFromLeft (96));
         moveBox.setBounds (row.removeFromRight (130));
         r.removeFromTop (6);
+        if (reconvertButton.isVisible())
+        {
+            audioRow = r.removeFromTop (28);
+            auto ar = audioRow;
+            ar.removeFromLeft (46);
+            soundBox.setBounds (ar.removeFromLeft (150));
+            ar.removeFromLeft (6);
+            rootBox.setBounds (ar.removeFromLeft (100));
+            ar.removeFromLeft (6);
+            gridBox.setBounds (ar.removeFromLeft (110));
+            ar.removeFromLeft (8);
+            sensitivity.setBounds (ar.removeFromLeft (110).reduced (0, 4));
+            ar.removeFromLeft (6);
+            reconvertButton.setBounds (ar.removeFromLeft (104));
+            ar.removeFromLeft (6);
+            hearButton.setBounds (ar.removeFromLeft (104));
+            r.removeFromTop (6);
+        }
+        else audioRow = {};
     }
     else
     {
         browse.setBounds (getWidth() / 2 - 50, getHeight() / 2 + 32, 100, 28);
         r.removeFromTop (60);
     }
-    r.removeFromBottom (22);
+    auto bottom = r.removeFromBottom (22);
     roll.setBounds (r);
+    // edit buttons for the selected note, bottom right
+    auto eb = bottom.removeFromRight (5 * 58);
+    for (auto* b : { &upButton, &downButton, &octUpButton, &octDownButton, &deleteButton })
+        b->setBounds (eb.removeFromLeft (58).reduced (2, 0));
 }
 
 // ===========================================================================
@@ -797,8 +1021,8 @@ MidiCloneEditor::MidiCloneEditor (MidiCloneProcessor& p)
     }
 
     setResizable (true, true);
-    setResizeLimits (1060, 760, 1800, 1340);
-    setSize (1180, 860);
+    setResizeLimits (1060, 800, 1800, 1400);
+    setSize (1180, 900);
     refreshAll();
     startTimerHz (30);
 }
@@ -867,7 +1091,7 @@ void MidiCloneEditor::refreshAll()
 
 void MidiCloneEditor::timerCallback()
 {
-    if (proc.changeCounter.load() != lastChange) refreshAll();
+    if (proc.changeCounter.load() != lastChange) { refreshAll(); resized(); }
 
     const int typeIdx = (int) proc.params.getRawParameterValue ("type")->load();
     if (! typeBox.isPopupActive() && typeBox.getSelectedItemIndex() != typeIdx)
@@ -975,7 +1199,7 @@ void MidiCloneEditor::resized()
     place (newNotesKnob, knobW, 40);
 
     r.removeFromTop (12);
-    source.setBounds (r.removeFromTop (196));
+    source.setBounds (r.removeFromTop (proc.getAudioInfo().isAudio ? 236 : 200));
     r.removeFromTop (12);
     footer = r.removeFromBottom (22);
     r.removeFromBottom (6);

@@ -317,7 +317,7 @@ int main (int argc, char** argv)
         std::cout << "\n  home note: " << mc::noteNameWithOctave (proc.getAnalysis().home) << "\n";
     }
 
-    if (argc >= 4)
+    if (argc >= 4 && juce::String (argv[3]) != "--audio")
     {
         // The user's corrected file: Fix Key must give exactly this
         const juce::File expectedFile (juce::File::getCurrentWorkingDirectory().getChildFile (argv[3]));
@@ -624,8 +624,116 @@ int main (int argc, char** argv)
     }
     proc.generate();
 
+    // ===================== Phase 4: Audio In =====================
+    for (int ai = 3; ai + 2 < argc + 1; ++ai)
+    {
+        if (juce::String (argv[ai]) != "--audio" || ai + 2 >= argc + 1) continue;
+        const juce::File wav (juce::File::getCurrentWorkingDirectory().getChildFile (argv[ai + 1]));
+        const juce::File truthFile (juce::File::getCurrentWorkingDirectory().getChildFile (argv[ai + 2]));
+        std::cout << "\n== Audio In: " << wav.getFileName() << " ==\n";
+        proc.setPreview (-1);
+        const auto err = proc.loadAudioFile (wav);
+        check (err.isEmpty(), "loads the audio file " + err);
+        check (proc.waitForConversion (60000), "converts in the background");
+        const auto info = proc.getAudioInfo();
+        std::cout << "  " << info.bpm << " BPM (" << info.bpmSource << "), " << info.bars << " bars, root "
+                  << (info.rootPc >= 0 ? mc::noteName (info.rootPc) : std::string ("-")) << " (" << info.rootSource << "), sound "
+                  << info.kind << " (" << info.kindReason << "), " << info.unsure << " unsure\n";
+
+        // compare with the truth MIDI (starts on the 16th grid, pitches)
+        juce::FileInputStream ts (truthFile);
+        juce::MidiFile tmf; tmf.readFrom (ts);
+        const int tpq = tmf.getTimeFormat();
+        std::vector<std::pair<long, int>> truth;
+        for (int t = 0; t < tmf.getNumTracks(); ++t)
+            for (auto* e : *tmf.getTrack (t))
+                if (e->message.isNoteOn()) truth.push_back ({ std::lround (e->message.getTimeStamp() / tpq * 4), e->message.getNoteNumber() });
+        std::sort (truth.begin(), truth.end());
+        const auto v = proc.getSourceView();
+        std::vector<std::pair<long, int>> got;
+        for (auto& n : v.notes) got.push_back ({ std::lround (n.start * 4), n.pitch });
+        std::sort (got.begin(), got.end());
+        int match = 0;
+        for (auto& t : truth) match += std::count (got.begin(), got.end(), t) > 0 ? 1 : 0;
+        std::cout << "  " << got.size() << " notes, " << match << " of " << truth.size() << " match the truth exactly\n";
+        check (match == (int) truth.size() && got.size() == truth.size(), "converted MIDI matches the truth note for note");
+        check (std::abs (v.lengthBeats - info.bars * 4.0) < 1e-6, "clip length is the loop length");
+
+        // correct a note: up, down, delete
+        const auto before = proc.getSourceView().notes;
+        int idx = proc.editSourceNote (0, MidiCloneProcessor::NoteEdit::up);
+        const bool upOk = idx >= 0 && proc.getSourceView().notes[(size_t) idx].pitch == before[0].pitch + 1;
+        idx = proc.editSourceNote (idx, MidiCloneProcessor::NoteEdit::down);
+        const bool downOk = idx >= 0 && proc.getSourceView().notes[(size_t) idx].pitch == before[0].pitch;
+        proc.editSourceNote (idx, MidiCloneProcessor::NoteEdit::remove);
+        const bool delOk = proc.getSourceView().notes.size() == before.size() - 1;
+        check (upOk && downOk && delOk, "notes can be moved up, down and deleted");
+
+        // Hear Audio: plays the loop while the transport runs
+        {
+            FakePlayHead aph;
+            aph.info.setBpm (info.bpm);
+            aph.info.setIsPlaying (true);
+            aph.info.setTimeSignature (juce::AudioPlayHead::TimeSignature { 4, 4 });
+            proc.setPlayHead (&aph);
+            auto energy = [&]()
+            {
+                double e = 0;
+                for (int b = 0; b < 100; ++b)
+                {
+                    aph.info.setPpqPosition (b * block / (sr * 60.0 / info.bpm));
+                    juce::MidiBuffer mb;
+                    proc.processBlock (buf, mb);
+                    e += buf.getRMSLevel (0, 0, block);
+                }
+                return e;
+            };
+            proc.setHearAudio (true);
+            const double on = energy();
+            proc.setHearAudio (false);
+            const double off = energy();
+            check (on > 0.5 && off < 1e-6, "Hear Audio plays the loop (and is silent when off)");
+            proc.setPlayHead (&ph);
+        }
+
+        // Re-convert with another root: every note moves with it
+        {
+            auto o = proc.getAudioInfo().options;
+            const auto ref = proc.getSourceView().notes;
+            const int oldRoot = proc.getAudioInfo().rootPc;
+            o.root = (oldRoot + 2) % 12;
+            proc.reconvert (o);
+            proc.waitForConversion (60000);
+            const auto moved = proc.getSourceView().notes;
+            bool shifted = moved.size() == truth.size();
+            for (size_t k = 0; shifted && k < moved.size() && k < truth.size(); ++k)
+                shifted = (moved[k].pitch % 12) == ((truth[k].second + 2) % 12) || info.kind != 2;
+            check (proc.getAudioInfo().rootPc == o.root && shifted, "Re-convert with another root moves the notes");
+            o.root = -1;
+            proc.reconvert (o);
+            proc.waitForConversion (60000);
+        }
+
+        // saved with the set, and clones generate from it
+        {
+            juce::MemoryBlock st;
+            proc.getStateInformation (st);
+            MidiCloneProcessor again;
+            again.setStateInformation (st.getData(), (int) st.getSize());
+            const auto ai2 = again.getAudioInfo();
+            check (ai2.isAudio && ! ai2.fileMissing && again.getSourceView().notes.size() == proc.getSourceView().notes.size()
+                   && std::abs (ai2.bpm - info.bpm) < 0.01, "audio source, notes and settings come back when the set reopens");
+            proc.generate();
+            bool inKey = true;
+            const auto key = proc.getSourceView().target;
+            for (auto& l : proc.getLanes()) for (auto& n : l.notes) inKey = inKey && mc::inKey (n.pitch, key);
+            check (! proc.getLanes()[0].empty && inKey, "10 clones generate from the converted audio, in " + juce::String (mc::keyName (key)));
+        }
+        break;
+    }
+
     // 8) screenshot of the window
-    proc.setPreview (2);
+    if (! proc.getAudioInfo().isAudio) proc.setPreview (2);
     ph.info.setIsPlaying (true);
     for (int b = 0; b < 60; ++b) { ph.info.setPpqPosition (b * block / spb + 2.3); juce::MidiBuffer mb; proc.processBlock (buf, mb); }
     proc.setLocked (6, true);

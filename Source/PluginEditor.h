@@ -34,15 +34,22 @@ public:
 class PianoRoll : public juce::Component
 {
 public:
-    // styles (optional, one per note): 0 normal, 1 out of key, 2 fixed, 3 fixed + repeat
+    // styles (optional, one per note): 0 normal, 1 out of key, 2 fixed, 3 fixed + repeat, 4 unsure (audio)
     void setNotes (std::vector<mc::Note> n, double lengthBeats, int beatsPerBar, int lowPitch, int highPitch,
                    std::vector<int> styles = {});
     void setPlayhead (double pos01) { playhead = pos01; repaint(); }
     void setHighlighted (bool h)    { highlighted = h; repaint(); }
+    void setWaveform (std::vector<float> w) { waveform = std::move (w); repaint(); }
+    void setSelected (int index)    { selected = index; repaint(); }
+    int getSelected() const         { return selected; }
+    int noteAt (juce::Point<int> p) const;   // index of the note under p, or -1
     void paint (juce::Graphics&) override;
 private:
+    juce::Rectangle<float> noteRect (const mc::Note& n) const;
     std::vector<mc::Note> notes;
     std::vector<int> styles;
+    std::vector<float> waveform;
+    int selected = -1;
     double lengthBeats = 4.0;
     int beatsPerBar = 4, low = 36, high = 48;
     double playhead = -1.0;
@@ -74,9 +81,22 @@ public:
     void mouseMove (const juce::MouseEvent&) override;
     void mouseDown (const juce::MouseEvent&) override;
     void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
     std::function<void (const juce::String&)> onStatus;
 private:
     void load (const juce::File&);
+    void syncAudioControls();
+    void edit (MidiCloneProcessor::NoteEdit e);
+    void sendReconvert();
+    // audio row
+    juce::ComboBox soundBox, rootBox, gridBox;
+    juce::Slider sensitivity;
+    juce::TextButton reconvertButton { "RE-CONVERT" }, hearButton { "HEAR AUDIO" };
+    juce::String audioStatus;
+    juce::Rectangle<int> audioRow;
+    bool converting = false;
+    // note editing
+    juce::TextButton upButton { "UP" }, downButton { "DOWN" }, octUpButton { "+OCT" }, octDownButton { "-OCT" }, deleteButton { "DELETE" };
     void rebuildKeyMenu();
     void syncKeyControls();
     MidiCloneProcessor& proc;

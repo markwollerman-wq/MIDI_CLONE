@@ -1294,10 +1294,20 @@ void generate (const Analysis& a, const Settings& s, LaneSet& lanes, std::uint32
         for (int attempt = 0; attempt < 400; ++attempt)
         {
             const double chaos = std::clamp ((attempt - 40) / 160.0, 0.0, 1.0);
+            // Sources with almost nothing to rearrange (one note repeated, locked rhythm) can't make
+            // 10 different clips. If nothing new turns up, loosen up: first let the rhythm move,
+            // then allow a few new notes from the key.
+            Settings sx = s;
+            if (attempt >= 150 && bestScore > 1.5)
+            {
+                sx.rhythm = RhythmMode::sameFeel;
+                sx.variation = std::max (s.variation, 6);
+                if (attempt >= 260) sx.newNotes = std::max (s.newNotes, 0.12f);
+            }
             int newCount = 0;
-            auto notes = s.type == MidiType::stab   ? makeStabClip (a, s, rng, chaos, newCount)
-                       : s.type == MidiType::chords ? makeChordClip (a, s, rng, chaos, newCount)
-                                                    : makePhraseClip (a, s, rng, chaos, newCount);
+            auto notes = sx.type == MidiType::stab   ? makeStabClip (a, sx, rng, chaos, newCount)
+                       : sx.type == MidiType::chords ? makeChordClip (a, sx, rng, chaos, newCount)
+                                                     : makePhraseClip (a, sx, rng, chaos, newCount);
             if (notes.empty()) continue;
 
             const double ovSrc = overlap (s.type == MidiType::chords ? a.polyNotes : a.notes, notes);
@@ -1315,10 +1325,11 @@ void generate (const Analysis& a, const Settings& s, LaneSet& lanes, std::uint32
                 if (! old.empty && ! old.locked && overlap (old.notes, notes) > 0.999) repeatsOld = true;
 
             const double limit = baseLimit + 0.05 * (attempt / 50);
+            const bool copyOfSource = ovSrc > 0.999;
             const double score = ovSrc + std::max (0.0, ovLanes - 0.7) + (repeatsOld ? 2.0 : 0.0)
-                               + (ovLanes > 0.999 ? 2.0 : 0.0);
+                               + (ovLanes > 0.999 ? 2.0 : 0.0) + (copyOfSource ? 2.0 : 0.0);
             if (score < bestScore) { bestScore = score; best = notes; lane.overlapWithSource = ovSrc; bestNew = newCount; }
-            if (repeatsOld || ovLanes > 0.999) continue;
+            if (repeatsOld || ovLanes > 0.999 || copyOfSource) continue;
             if (ovSrc <= limit && ovLanes <= 0.7 + 0.05 * (attempt / 50)) break;
         }
 
